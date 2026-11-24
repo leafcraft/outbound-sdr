@@ -309,12 +309,16 @@ enrichment for the reply's lead, so classification/drafting is in-context.
 **Role.** Review replies the agents flagged; either send the response or
 trigger a booking. The one place a person works the actual conversation.
 **`human_interface: default`** (Studio inbox; Slack/email swappable).
-**Wires (route on `human_message`).**
-- → `meeting_scheduler_agent` when reply = `book`.
-- → `records_keeper_agent` when reply = `send_reply` (the SDR sent the
+**Reply reader.** `chain` with a `reply_reader` (`gpt-4o-mini`): the SDR
+types a reply and the reader turns it into a `verdict` — `book`,
+`send_reply`, `hold` or `answer`.
+**Wires (route on `verdict`).**
+- → `meeting_scheduler_agent` when verdict = `book`.
+- → `records_keeper_agent` when verdict = `send_reply` (the SDR sent the
   reply from their own mailbox; the outcome is logged to the CRM — the pod
   sends nothing on this branch).
-- → `audit_logger_agent` otherwise (`hold` or anything else).
+- → `audit_logger_agent` on `hold` (including the timeout default).
+- → `reply_triager_agent` on `answer`, only when it asked.
 **Inputs.** `reply_id, lead_id, draft_response, classified_as`.
 
 ### 4.10 `meeting_scheduler_agent` — calendar (SYSTEM, calendar MCP)
@@ -332,14 +336,16 @@ tools `find_slots`, `book_meeting`.
 **`@sdk.intelligence`** — `shape_crm_ack`.
 **Wires.** → `audit_logger_agent` always.
 
-### 4.12 Human gates summary
+### 4.12 Human steps summary
 - `growth_lead_human` — signs off a **new/changed GTM** before it drives offerings.
 - `sales_lead_human` — approves a **campaign before send** (spend + brand).
 - `sdr_human` — works **replies** → response or booking.
 Nothing proceeds on silence: if nobody answers in time (24 h /
-24 h / 4 h), the Inbox card closes and the ticket records that no
-reply came; nobody is chased automatically. Each seat routes on
-`human_message` with a catch-all to audit, no placeholder `operator_ids`.
+24 h / 4 h), the seat's default reply (`verdict: hold`,
+`held_for_review`) goes through its routes like any reply and lands in
+audit; nobody is chased automatically. Each seat routes on `verdict`
+with `hold` to audit and `answer` back to only the agent that asked; no
+placeholder `operator_ids`, and no person seat calls another.
 
 ---
 

@@ -14,7 +14,8 @@ Decorators (bottom-up execution):
       (deterministic).
 
 Approval: requires_approval defaults TRUE; approved=false on first pass;
-approved is read from the human resume (input human_message == 'approve').
+approved is read from the human resume (verdict == 'approve', from the seat's
+reply_reader; human_message when there is no verdict).
 
 auto_discover matches function name 'campaign_strategist_agent' to YAML config.
 """
@@ -67,7 +68,8 @@ def _approved_from_resume(input_data: dict) -> bool:
     """True only when a human explicitly approved on the resume."""
     if not isinstance(input_data, dict):
         return False
-    msg = str(input_data.get("human_message", "")).strip().lower()
+    # 2.4.528: the seat's reply_reader puts its reading in `verdict`.
+    msg = str(input_data.get("verdict") or input_data.get("human_message") or "").strip().lower()
     return msg == "approve"
 
 
@@ -116,7 +118,7 @@ async def persist_campaign(result: dict, ctx: dict) -> dict[str, Any]:
     result["campaign_id"] = campaign.get("campaign_id", result.get("campaign_id", ""))
     # The approval request travels through a human seat, whose reply carries
     # only the verdict — remember which campaign this session is about so the
-    # agent behind the gate can record the verdict against it.
+    # agent behind the decision can record the verdict against it.
     store.bind_session(str((ctx or {}).get("session_id", "")), result["campaign_id"])
     logger.info(
         f"persist_campaign — campaign_id={result['campaign_id']} "

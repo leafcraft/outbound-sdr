@@ -128,7 +128,7 @@ def get_campaign(campaign_id: str) -> dict[str, Any]:
 
 # ── Campaign approval (the send gate's verdict, on record) ───────────
 #    The Sales Lead's reply is the approval. It is written here by the first
-#    agent behind the gate (prospector_agent) from the reply itself, and the
+#    agent behind the decision (prospector_agent) from the reply itself, and the
 #    launcher's floor re-reads it. Persisted (not in-process): an approval can
 #    take a business day, and the app may restart in between.
 def bind_session(session_id: str, campaign_id: str) -> None:
@@ -146,7 +146,7 @@ def campaign_for_session(session_id: str) -> str:
 
 
 def record_approval(campaign_id: str, approver: str, verdict: str) -> dict[str, Any]:
-    """Record the approver's verdict on the campaign. Only 'approve' approves;
+    """Record the decision-maker's verdict on the campaign. Only 'approve' approves;
     anything else leaves the campaign unapproved (status 'not_approved')."""
     with _LOCK:
         store = _load("campaigns")

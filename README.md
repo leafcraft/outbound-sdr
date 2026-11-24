@@ -40,9 +40,9 @@ gates every campaign.
 | `inbox_monitor_agent` | Reply ingest | Pull new replies on a cron | Programmatic (MCP — mailbox) |
 | `meeting_scheduler_agent` | Booker | Book the meeting on the calendar | Programmatic (MCP — calendar) |
 | `records_keeper_agent` | CRM sync | Write campaign + outcomes back to CRM | Programmatic (MCP — Salesforce/HubSpot) |
-| `growth_lead_human` | GTM approver | Sign off a new or materially-changed GTM before it drives offerings | Human gate |
-| `sales_lead_human` | Campaign approver | Approve a campaign before anything sends (spend + brand) | Human gate |
-| `sdr_human` | Reply worker | Work each reply that needs judgment → response or booking | Human gate |
+| `growth_lead_human` | GTM decision-maker | Sign off a new or materially-changed GTM before it drives offerings | Human member |
+| `sales_lead_human` | Campaign decision-maker | Approve a campaign before anything sends (spend + brand) | Human member |
+| `sdr_human` | Reply worker | Work each reply that needs judgment → response or booking | Human member |
 | `audit_logger_agent` | WORM audit | Hash-chain every decision + send | External (custom sink); terminus |
 
 2.4.484's `scaling.copies.mode: auto` with `claim_tool: claim_leads` could replace
@@ -62,7 +62,7 @@ connector URL.
 
 | Setting | What it's for | Notes |
 |---|---|---|
-| `LEAFMESH_LICENSE_KEY` | LeafMesh runtime license | **Required.** |
+| `LEAFMESH_LICENSE_KEY` | first start | Not kept in `.env`: `create-leafmesh --start` (or `--load`) asks for it once at the first start to sign this environment in (leafmesh 2.4.538+) |
 | `ANTHROPIC_API_KEY` | The GTM / offering / campaign / enrichment / triage LLMs (Claude) | **Required.** |
 | `OPENAI_API_KEY` | The Manager model | **Required** unless you change `manager.model`. |
 | `REDIS_HOST` / `REDIS_PORT` / `REDIS_PASSWORD` | State store | Defaults to `localhost:6379`. Bring your own Redis, or let `create-leafmesh --start .` start one. |
@@ -148,16 +148,19 @@ step real. The GTM sign-off, campaign approval and reply review land in
   before it drives offerings (routine appends stay autonomous).
 - **Campaign approval** — the Sales Lead approves before any lead is
   sourced or any email sent (spend + brand). The approval is written onto
-  the campaign record by the first agent behind the gate, and the launcher
+  the campaign record by the first agent behind the decision, and the launcher
   re-reads it before anything is staged or sent; an unapproved campaign
   sources nothing. There is no switch to turn it off.
 - **Reply review** — every reply that needs judgment is worked by a
-  human: `book` triggers the booking; `send_reply` logs a reply the SDR sent
-  from their own mailbox to the CRM (the pod sends nothing on that branch);
-  anything else is recorded.
-- **Silence** — if nobody answers a gate in time (Growth Lead and Sales
-  Lead: 24 h; SDR: 4 h), the request waits no longer: its Inbox
-  card closes and the ticket records that no reply came. Nothing is sourced,
+  human. The Inbox has no buttons: the SDR types a reply and a small reply
+  reader (`gpt-4o-mini`) turns it into a `verdict`. `book` triggers the
+  booking; `send_reply` logs a reply the SDR sent from their own mailbox to
+  the CRM (the pod sends nothing on that branch); `hold` (no, not now, wait,
+  anything unclear) is recorded in the audit log; `answer` (the SDR answered
+  an agent's question) goes back to only the agent that asked.
+- **Silence** — if nobody answers in time (Growth Lead and Sales
+  Lead: 24 h; SDR: 4 h), the seat's default reply, `hold`, goes through its
+  routes like any reply and is recorded in the audit log. Nothing is sourced,
   sent or approved on silence, and nobody is chased automatically.
 - **The Manager** escalates to the Growth/RevOps Lead only when an agent
   hits an error a retry cannot fix, when 5 different agents fail in one

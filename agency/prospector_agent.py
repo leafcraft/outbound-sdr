@@ -153,7 +153,8 @@ APPROVER = "sales_lead_human"
 
 def _verdict(input_data: dict[str, Any]) -> tuple[str, str]:
     """(verdict, who) — the Sales Lead's reply, if this call follows it."""
-    msg = str(_pick(input_data, "human_message", "") or "").strip().lower()
+    # 2.4.528: the seat's reply_reader puts its reading in `verdict`.
+    msg = str(_pick(input_data, "verdict", "") or _pick(input_data, "human_message", "") or "").strip().lower()
     who = str(_pick(input_data, "source_agent", "") or "")
     return msg, who
 
