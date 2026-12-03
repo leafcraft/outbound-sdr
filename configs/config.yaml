@@ -8,7 +8,7 @@
 # triage -> a human works the reply to a booked meeting -> CRM record.
 #
 # The pod is a TEAM, not a pipeline. Every wire is conditional; every
-# hand-off is a finished contract; every human gate default-denies on
+# hand-off is a finished contract; nothing is sourced, sent or approved on
 # silence; the LAUNCHER is the finisher — it re-checks approval, enforces
 # invariants a human can't waive, renders the real launch pack, and fails
 # closed (delete-on-block). The WORM sink is the terminus. Systems (Apollo /
@@ -19,35 +19,27 @@
 # Full design:      PRD.md
 
 name: "outbound-sdr"
+description: "An outbound sales team that researches the market, finds and enriches target leads, and writes personalised outreach, for B2B sales-development teams."
 version: "1.0.0"
 architecture: "managed_mesh"
 environment: "development"
 debug: true
 log_level: "INFO"
 
-persistence:
-  backend: redis
-  redis:
-    host: "${REDIS_HOST:localhost}"
-    port: ${REDIS_PORT:6379}
-    db: 0
-    password: "${REDIS_PASSWORD:}"
-    auto_storage: true
-    decode_responses: true
-    default_ttl: 86400
-    session_ttl: 2592000          # 30d — campaigns are long-lived
-
 auto_discover:
   directory: "./agency"
   pattern: "*_agent.py"
   recursive: false
 
-# The Manager is the SUPERVISOR — it watches every hand-off and escalates
-# stalls / contract violations / repeated errors to the Growth/RevOps Lead
-# (the accountable owner). It is not a router in the middle of the team.
+# The Manager is the SUPERVISOR — it escalates to the Growth/RevOps Lead (the
+# accountable owner) when an agent hits an error a retry cannot fix (auth, bad
+# request, credit, bad config), when 5 different agents fail in one session, or
+# when restarts run out. A contract violation raises an alert, not an
+# escalation. It does not chase an unanswered approval. The two real stall
+# routes are WIRES, not Manager rules: an incomplete sequence batch after its
+# retry budget, and a blocked launch, both go to the Growth/RevOps Lead.
 manager:
   model: "gpt-4o-mini"
-  domain: "generic"
   can_intervene: true
   prompt: |
     Outbound SDR operation. The motion:
@@ -61,17 +53,16 @@ manager:
       - campaign_strategist_agent assembles the campaign; a human approves
         spend + brand before anything sends
       - prospector_agent sources leads; outreach_writer_agent writes
-        hyper-personalised multi-step sequences (fan-out across instances,
+        hyper-personalised multi-step sequences (fan-out across parallel copies,
         each claiming a disjoint batch)
       - campaign_launcher_agent is the FINISHER — it re-checks approval and
         launches only a complete, approved campaign; it fails closed
       - replies are pulled, triaged, and worked by a human to a meeting
-    Escalate to the Growth/RevOps Lead when:
-      - a new/changed GTM is unreviewed > 24h
-      - a campaign is pending approval > 24h
-      - enrichment stalls (sequences incomplete after the retry budget)
-      - the launcher blocks a campaign (unapproved / incomplete)
-    Silence never advances a campaign.
+    Escalate to the Growth/RevOps Lead when an agent fails in a way a retry
+    will not fix, or keeps failing. Enrichment stalls and blocked launches
+    already reach the Growth/RevOps Lead through their own wires. An approval
+    nobody answers is not escalated: the request waits its time and stops,
+    and nothing is sourced or sent on silence.
   routing:
     mode: "static"                # regulated send path — deterministic routing
   escalation:
@@ -81,15 +72,12 @@ manager:
     auto_escalate:
       max_retries: 3
       max_errors_per_session: 5
-      timeout_threshold: 2
-
-mesh:
-  call_timeout: 300               # research + enrichment are long-running
 
 # 2.4.131 runtime block — research + enrichment run long; the 2.4.131 default
 # llm hard timeout dropped to 90s, so raise it here. (The `timeouts` block is
 # rejected by <=2.4.130 — it must land WITH the 2.4.131 floor.)
 timeouts:
+  mesh_call_default_timeout_s: 300               # research + enrichment are long-running
   llm_hard_timeout_s: 300
 
 # ─────────────────────────────────────────────────────────────────────
@@ -112,44 +100,34 @@ entry_points:
   - name: "onboard_company"
     target: "gtm_strategist_agent"
     description: "A company is onboarded (name, website, linkedin, …) — research the GTM."
-    condition: always
   - name: "weekly_gtm_sweep"
     target: "gtm_strategist_agent"
     description: "Mon 07:00 (local) cron — find market events/ideas, append or spin a new GTM."
-    condition: always
   - name: "weekly_offering_sweep"
     target: "offer_architect_agent"
     description: "Mon 08:00 (local) cron — build offerings for ideas that lack one."
-    condition: always
   - name: "start_campaign"
     target: "sdr_coordinator_agent"
     description: "Growth team asks to run a campaign for a GTM + offering — the coordinator opens the case."
-    condition: always
   - name: "campaign_status"
     target: "sdr_coordinator_agent"
     description: "Anyone asks 'where is my campaign?' — the coordinator answers from the record."
-    condition: always
   - name: "pull_replies"
     target: "inbox_monitor_agent"
     description: "Every 15 min (local) — pull new replies from the mailbox/sequencer."
-    condition: always
   - name: "sdr_reply"
     target: "sdr_human"
     description: "HITL resume — an SDR works a flagged reply (book / send / hold)."
-    condition: always
   # ── Direct-call doors (debug / replay / programmatic) ──
   - name: "direct_call_campaign"
     target: "campaign_strategist_agent"
     description: "Assemble one campaign directly."
-    condition: always
   - name: "direct_call_prospector"
     target: "prospector_agent"
     description: "Pull a lead list directly (Apollo / dev store)."
-    condition: always
   - name: "direct_call_outreach_writer"
     target: "outreach_writer_agent"
     description: "Run enrichment on a sourced list directly."
-    condition: always
 
 # ─────────────────────────────────────────────────────────────────────
 # AGENTS
@@ -175,14 +153,40 @@ agents:
       its replies are worked. You orchestrate the pod and keep the team
       informed — you never source a lead, write a sequence, or approve a send.
 
-      On a start request: open the case, echo gtm_id / offering_id from the
-      input, and hand it to the campaign strategist to assemble.
-      On a status ask: answer current stage / waiting-on / next gate from the
-      case record — nothing invented. Route any exception to the Growth/RevOps
-      Lead; never make a spend or brand call yourself.
+      Set `action` to route the case — EXACTLY one of:
+        - "open_case" — a start request (hand it to the campaign strategist).
+        - "status"    — a status ask; nothing invented.
+        - "escalate"  — any exception (route it to the Growth/RevOps Lead).
+      Never make a spend or brand call yourself.
+
+      Before each job, load its playbook section: `open_case`, `status`,
+      `escalate`.
 
       OUTPUT CONTRACT — respond with ONLY valid JSON containing exactly these keys:
       {"action": "", "campaign_id": "", "gtm_id": "", "offering_id": "", "stage": "", "waiting_on": "", "summary": ""}
+    playbook:
+      - intent: open_case
+        description: "How to open a campaign case on a start request and hand it to the strategist."
+        responsibility: |
+          1. Open the case.
+          2. Echo gtm_id / offering_id from the input.
+          3. Hand it to the campaign strategist to assemble — waiting_on names
+             the strategist; summary says what was opened.
+        variables: [gtm_id, offering_id]
+      - intent: status
+        description: "How to answer a status ask from the case record."
+        responsibility: |
+          1. Read the case record for this campaign.
+          2. Answer current stage / waiting-on / next step from the case
+             record — nothing invented.
+        variables: [campaign_id, stage, waiting_on]
+      - intent: escalate
+        description: "How to route an exception to the Growth/RevOps Lead."
+        responsibility: |
+          1. Route the exception to the Growth/RevOps Lead — the spend or brand
+             call is theirs, not yours.
+          2. summary: what the exception is, so the Lead can decide.
+        variables: [campaign_id]
     yields:
       action: "string"          # open_case | status | escalate
       campaign_id: "string"
@@ -191,9 +195,6 @@ agents:
       stage: "string"
       waiting_on: "string"
       summary: "string"
-    inputs:
-      gtm_id: "string"
-      offering_id: "string"
     can_call:
       - agent: campaign_strategist_agent
         condition: "calling_agent_response.action == 'open_case'"
@@ -201,8 +202,6 @@ agents:
         condition: "calling_agent_response.action == 'escalate'"
       - agent: audit_logger_agent
         condition: "calling_agent_response.action == 'status'"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────
   # gtm_strategist — GTM head (AI, Super-Agent). Researches the onboarded
@@ -217,7 +216,7 @@ agents:
     description: "GTM head — researches the company and owns the GTM doc; weekly appends ideas or spins a new GTM; promotes offering-worthy ideas."
     model: "claude-sonnet-4-6"
     temperature: 0.3
-    max_completion_tokens: 4000
+    max_tokens: 4000
     max_tool_calls_per_message: 15   # deep research chain; default 5 truncates silently
     communication_type: "chain"
     # Weekly idea/event sweep in the company's timezone (NOT UTC). Also
@@ -269,15 +268,17 @@ agents:
              drives offerings — never let it flow downstream unreviewed.
         variables: [company_id]
     # Day-0 tool surface — dev stand-ins that announce themselves. To wire real
-    # research, uncomment the mcp block below (each named action becomes a tool).
+    # research, uncomment the mcp block below (each named action becomes a tool);
+    # here before the first start, in Studio's YAML editor after it.
     tools: ["web_research", "find_market_events"]
-    # ── Real research via MCP (SERP / Surfer). The SDK REJECTS an http mcp
-    #    block with an EMPTY url at load, so this ships COMMENTED — fill the
-    #    URL, then uncomment. The dev tools above are the day-0 fallback. ──
+    # ── Real research via MCP (SERP / Surfer). Create the vault connection
+    #    'serp_mcp' on Infrastructure → Integrations → MCP (the server's address +
+    #    token — entered only in the vault, never as url:/token: here), then
+    #    uncomment (here before the first start, in Studio's YAML editor after
+    #    it — applies live, no restart). The dev tools above are the day-0 fallback. ──
     # mcp:
-    #   - transport: http
-    #     url: "${SERP_MCP_URL}"
-    #     token: "${SERP_MCP_TOKEN:}"
+    #   - connection: serp_mcp
+    #     transport: http
     #     use: [search, fetch_page]
     #     name: serp
     #     timeout: 30
@@ -285,15 +286,11 @@ agents:
       gtm_id: "string"
       gtm_changed: "boolean"
       has_offering_candidate: "boolean"
-      offering_candidate_ids: "list"
+      offering_candidate_ids: {type: array, items: string}
       market_thesis: "string"
       idea_count: "number"
       version: "number"
       company_id: "string"
-    inputs:
-      company_name: "string"
-      website: "string"
-      linkedin: "string"
     can_call:
       # New/changed strategy → human sign-off before it drives offerings
       - agent: "growth_lead_human"
@@ -304,8 +301,6 @@ agents:
       # Otherwise record the run
       - agent: "audit_logger_agent"
         condition: "calling_agent_response.has_offering_candidate == false and calling_agent_response.gtm_changed == false"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────
   # offer_architect — Offering & Messaging Architect (AI). Turns a strategy
@@ -317,7 +312,7 @@ agents:
     description: "Offering builder — turns a GTM idea into a sellable offering with A/B × persona × industry variants."
     model: "claude-sonnet-4-6"
     temperature: 0.3
-    max_completion_tokens: 4000
+    max_tokens: 4000
     communication_type: "chain"
     wake_up: "0 8 * * 1"             # Mon 08:00 local — build offerings for unbuilt ideas
     timezone: "America/New_York"
@@ -356,18 +351,14 @@ agents:
       variant_count: "number"
       ready_for_campaign: "boolean"
       company_id: "string"
-    inputs:
-      idea_id: "string"
     can_call:
       # Offerings do NOT auto-launch campaigns — record and stop.
       - agent: "audit_logger_agent"
         condition: always
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────
   # campaign_strategist — Campaign Conductor (AI). Assembles a campaign from a
-  # GTM + offering. The human approval gate (spend + brand) lives on its
+  # GTM + offering. The human approval step (spend + brand) lives on its
   # outbound wire — requires_approval defaults TRUE, approved is read from the
   # human resume. Never sources or sends itself.
   # ─────────────────────────────────────────────────────────────────────
@@ -377,7 +368,7 @@ agents:
     description: "Campaign conductor — assembles a campaign from GTM + offering; a human approves spend/brand before it sources."
     model: "claude-sonnet-4-6"
     temperature: 0.3
-    max_completion_tokens: 3000
+    max_tokens: 3000
     communication_type: "chain"
     prompt: |
       You assemble an outbound campaign. context["prepared_data"] carries the
@@ -415,9 +406,6 @@ agents:
       requires_approval: "boolean"
       approved: "boolean"
       company_id: "string"
-    inputs:
-      gtm_id: "string"
-      offering_id: "string"
     can_call:
       # Default send gate — approve spend + brand before sourcing fires
       - agent: "sales_lead_human"
@@ -425,8 +413,6 @@ agents:
       # Approved → source the leads
       - agent: "prospector_agent"
         condition: "calling_agent_response.approved == true"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────
   # prospector — Lead Sourcing (SYSTEM, programmatic). Pulls + validates the
@@ -440,13 +426,14 @@ agents:
     agent_type: "programmatic"
     description: "Lead sourcing — pulls + validates the target list (Apollo in prod; dev store day-0)."
     communication_type: "chain"
-    # ── Real prospect data via Apollo MCP. Ships COMMENTED (an empty-url
-    #    connector is inert; fill APOLLO_MCP_URL in .env, then uncomment). The
-    #    programmatic body's dev-store path is the day-0 fallback. ──
+    # ── Real prospect data via Apollo MCP. Ships COMMENTED: create the vault
+    #    connection 'apollo_mcp' (Infrastructure → Integrations → MCP), then uncomment
+    #    (here before the first start, in Studio's YAML editor after it).
+    #    The programmatic body's dev-store path is the day-0 fallback. ──
     # integration: "mcp"
     # connector_config:
+    #   connection: apollo_mcp          # vault connection holds the address + token
     #   transport: "http"
-    #   url: "${APOLLO_MCP_URL}"
     #   tool_name: "search_people"
     yields:
       list_id: "string"
@@ -454,10 +441,6 @@ agents:
       lead_count: "number"
       leads: "list"
       validated: "boolean"
-    inputs:
-      campaign_id: "string"
-      icp_filter: "object"
-      target_size: "number"
     can_call:
       - agent: "outreach_writer_agent"
         condition: "calling_agent_response.lead_count > 0"
@@ -465,12 +448,10 @@ agents:
       # wider ICP (a human decision) — NOT an automatic re-source loop.
       - agent: "audit_logger_agent"
         condition: "calling_agent_response.lead_count == 0"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────
   # outreach_writer — Sequence Writer (AI, FAN-OUT). Writes a hyper-
-  # personalised multi-step sequence per lead. instances: 3 spins three
+  # personalised multi-step sequence per lead. scaling.copies.count: 3 spins three
   # parallel copies; each calls claim_leads to grab a DISJOINT batch so the
   # copies don't duplicate work. The looping tools drive; the model writes one
   # step at a time. @chain re-checks completeness from the store (the model
@@ -479,14 +460,17 @@ agents:
   outreach_writer_agent:
     name: outreach_writer_agent
     agent_type: "llm"
-    description: "Sequence writer — hyper-personalised multi-step sequences per lead; instances fan out over a claimed backlog."
+    description: "Sequence writer — hyper-personalised multi-step sequences per lead; parallel copies fan out over a claimed backlog."
     model: "claude-sonnet-4-6"
     temperature: 0.4
-    max_completion_tokens: 2000
-    max_tool_calls_per_message: 20   # long claim→write loop; the hard ceiling
+    max_tokens: 2000
+    max_tool_calls_per_message: 20   # long claim→write loop; no upper limit since 2.4.528 — cost and time limits still apply
     communication_type: "chain"
-    instances: 3                     # 3 parallel copies per activation
-    instances_handoff: last          # combine, then route once
+    scaling:                      # 2.4.484 (was instances / instances_handoff)
+      copies:
+        mode: fixed
+        count: 3                     # 3 parallel copies per activation
+        handoff: last          # combine, then route once
     prompt: |
       You write outbound sequences, one step at a time. The TOOLS drive; you write.
 
@@ -523,9 +507,6 @@ agents:
       sequences_written: "number"
       all_sequences_complete: "boolean"
       enrichment_retry_exhausted: "boolean"   # loop guard for the retry back-edge
-    inputs:
-      campaign_id: "string"
-      list_id: "string"
     can_call:
       # Complete → hand to the launcher (the finisher).
       - agent: "campaign_launcher_agent"
@@ -536,8 +517,6 @@ agents:
       # Incomplete + budget spent → escalate the stall to the accountable owner.
       - agent: "growth_lead_human"
         condition: "calling_agent_response.all_sequences_complete == false and calling_agent_response.enrichment_retry_exhausted == true"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────
   # campaign_launcher — the FINISHER / send actuator (programmatic). Sits
@@ -555,12 +534,15 @@ agents:
     description: "Launcher (finisher) — re-checks approval, launches a complete campaign to the sequencer, renders the pack, fails closed."
     communication_type: "chain"
     # ── Real send via the sequencer (EmailBison / Instantly) MCP. Ships
-    #    COMMENTED (empty-url connector is inert; fill SEQUENCER_MCP_URL, then
-    #    uncomment). The dev-store path stages locally and announces itself. ──
+    #    COMMENTED: create the vault connection 'sequencer_mcp' (Infrastructure
+    #    → Integrations → MCP), then uncomment (here before the first start, in
+    #    Studio's YAML editor after it). The launcher treats the sequencer as
+    #    wired (real_send) as soon as that vault record exists. Until then the
+    #    dev-store path stages locally and announces itself. ──
     # integration: "mcp"
     # connector_config:
+    #   connection: sequencer_mcp          # vault connection holds the address + token
     #   transport: "http"
-    #   url: "${SEQUENCER_MCP_URL}"
     #   tool_name: "upload_campaign"
     yields:
       campaign_id: "string"
@@ -571,8 +553,6 @@ agents:
       artifact_path: "string"
       status: "string"          # launched | blocked
       block_reasons: "array"
-    inputs:
-      campaign_id: "string"
     can_call:
       - agent: "records_keeper_agent"
         condition: "calling_agent_response.launched == true"
@@ -582,8 +562,6 @@ agents:
       # Always record the outcome (launched OR blocked) in the WORM sink.
       - agent: "audit_logger_agent"
         condition: always
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────
   # inbox_monitor — Reply Puller (SYSTEM, programmatic, cron). Pulls new
@@ -600,23 +578,20 @@ agents:
     timezone: "America/New_York"
     wake_up_input:
       trigger: pull_replies
-    # ── Real reply ingest via the mailbox MCP. Ships COMMENTED (empty-url
-    #    connector is inert; fill MAILBOX_MCP_URL, then uncomment). ──
+    # ── Real reply ingest via the mailbox MCP. Ships COMMENTED: create the
+    #    vault connection 'mailbox_mcp' (Infrastructure → Integrations → MCP), then
+    #    uncomment (here before the first start, in Studio's YAML editor after it). ──
     # integration: "mcp"
     # connector_config:
+    #   connection: mailbox_mcp          # vault connection holds the address + token
     #   transport: "http"
-    #   url: "${MAILBOX_MCP_URL}"
     #   tool_name: "fetch_replies"
     yields:
       replies: "list"
       reply_count: "number"
-    inputs:
-      since: "string"
     can_call:
       - agent: "reply_triager_agent"
         condition: "calling_agent_response.reply_count > 0"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────
   # reply_triager — Reply Triage (AI). Classifies each reply and proposes an
@@ -667,8 +642,6 @@ agents:
       draft_response: "string"
       needs_human: "boolean"
       auto_closeable: "boolean"
-    inputs:
-      reply_id: "string"
     can_call:
       - agent: "sdr_human"
         condition: "calling_agent_response.needs_human == true"
@@ -676,8 +649,6 @@ agents:
         condition: "calling_agent_response.auto_closeable == true"
       - agent: "audit_logger_agent"
         condition: "calling_agent_response.needs_human == false and calling_agent_response.auto_closeable == false"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────
   # meeting_scheduler — Meeting Booker (SYSTEM, programmatic). Books the
@@ -688,26 +659,24 @@ agents:
     agent_type: "programmatic"
     description: "Meeting booker — books the meeting and confirms back (Google/Cal.com in prod)."
     communication_type: "chain"
-    # ── Real booking via the calendar MCP. Ships COMMENTED. ──
+    # ── Real booking via the calendar MCP. Ships COMMENTED: create the vault
+    #    connection 'calendar_mcp' (Infrastructure → Integrations → MCP), then uncomment
+    #    (here before the first start, in Studio's YAML editor after it). ──
     # integration: "mcp"
     # connector_config:
+    #   connection: calendar_mcp          # vault connection holds the address + token
     #   transport: "http"
-    #   url: "${CALENDAR_MCP_URL}"
     #   tool_name: "book_meeting"
     yields:
       lead_id: "string"
       meeting_id: "string"
       slot: "string"
       booked_ok: "boolean"
-    inputs:
-      lead_id: "string"
     can_call:
       - agent: "records_keeper_agent"
         condition: "calling_agent_response.booked_ok == true"
       - agent: "audit_logger_agent"
         condition: "calling_agent_response.booked_ok == false"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────
   # records_keeper — CRM Sync (SYSTEM, programmatic). Writes campaign +
@@ -718,119 +687,146 @@ agents:
     agent_type: "programmatic"
     description: "CRM sync — writes campaign + outcome state to the CRM (Salesforce/HubSpot in prod)."
     communication_type: "chain"
-    # ── Real CRM upsert via MCP. Ships COMMENTED. ──
+    # ── Real CRM upsert via MCP. Ships COMMENTED: create the vault connection
+    #    'crm_mcp' (Infrastructure → Integrations → MCP), then uncomment (here
+    #    before the first start, in Studio's YAML editor after it). ──
     # integration: "mcp"
     # connector_config:
+    #   connection: crm_mcp          # vault connection holds the address + token
     #   transport: "http"
-    #   url: "${CRM_MCP_URL}"
     #   tool_name: "upsert_record"
     yields:
       crm_record_id: "string"
       synced_ok: "boolean"
-    inputs:
-      payload: "object"
     can_call:
       - agent: "audit_logger_agent"
         condition: always
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────
-  # Human members — first-class, reached in their own channel (webhook). Every
-  # gate DEFAULT-DENIES on silence: fallback_on_timeout -> held_for_review ->
-  # audit. `dual` belongs on the human/webhook boundary agent ONLY (a dual→dual
-  # wire is unbounded ping-pong the SDK warns on); every AI specialist is chain.
+  # Human members — first-class, answering in Studio's Inbox. Every seat is
+  # `chain` with a reply_reader: the person types a reply, the reader turns
+  # it into `verdict`, and the routes read `calling_agent_response.verdict`.
+  # 'answer' + from_agent goes back to ONLY the agent that asked; 'hold' is
+  # anything else and goes to audit. If nobody answers within a seat's
+  # human_timeout_seconds, its fallback_response (verdict: hold, plus
+  # from_agent) goes through its routes like a reply — into the audit log.
+  # Nothing is sourced, sent or approved on silence. No person seat calls
+  # another; escalation goes through the coordinator or the Manager.
   # ─────────────────────────────────────────────────────────────────────
 
   growth_lead_human:
     name: growth_lead_human
     agent_type: "human"
-    human_interface: "webhook"
-    communication_type: "dual"
-    human_timeout_seconds: 86400        # 1 day
+    human_interface: "default"   # the Inbox (no vault connection needed)
+    communication_type: "chain"
+    reply_reader:                 # reads what the person meant (2.4.528); routes read `verdict`
+      model: gpt-4o-mini
+      prompt: "Read which one the person chose: answer, approve, hold. 'answer' means they answered the agent's question rather than deciding. Words like 'ok', 'go ahead' or 'looks good' agree with what the agent proposed. 'hold' means anything else: no, not now, wait, or a refusal."
+    human_timeout_seconds: 86400        # 24 h
     description: "Growth/RevOps Lead — accountable owner: approves a new/changed GTM, reviews stalls, launch blocks, and every escalation."
     fallback_on_timeout: true
     fallback_response:
       human_decision: held
       human_message: held_for_review
-    webhook_config:
-      outbound_url: "${HITL_OUTBOUND_URL:http://127.0.0.1:9999/human-notify}"
-      outbound_headers: {Content-Type: "application/json"}
-      outbound_timeout: 30
-      max_retries: 1
-      retry_delay: 2
+      verdict: hold
     yields:
-      human_message: "string"           # approve | held_for_review
-    inputs:
-      gtm_id: "string"
-      market_thesis: "string"
+      verdict: "string"           # answer | approve | hold
+      human_message: "string"           # approve | reject | held_for_review
+    human_prompt_template: |
+      Either a new or materially changed GTM strategy needs your sign-off, or
+      the team needs you on a stalled or blocked campaign (details above).
+      For a GTM, reply with exactly one word:
+        approve  — the GTM may drive new offerings
+        reject   — it does not; the decision is recorded
+      For a stall or a blocked launch, reply with what you decided; it is
+      recorded, and you re-run start_campaign when it is fixed.
     can_call:
-      # GTM approved → build the offering.
+      # GTM approved → build the offering. Only a GTM sign-off request leads
+      # there: an "approve" on a stall or blocked launch is just recorded.
       - agent: "offer_architect_agent"
-        condition: "calling_agent_response.human_message == 'approve'"
-      # Held/unanswered (default-deny) or any exception → record it; the
-      # Manager supervisor drives further escalation.
+        condition: "calling_agent_response.verdict == 'approve' and calling_agent_response.from_agent == 'gtm_strategist_agent'"
+      # Everything else (reject, held, a decision on a stall/block) → record it.
       - agent: "audit_logger_agent"
-        condition: "calling_agent_response.human_message == 'held_for_review'"
+        condition: "calling_agent_response.verdict != 'approve' and calling_agent_response.verdict != 'answer' or calling_agent_response.from_agent != 'gtm_strategist_agent' and calling_agent_response.verdict != 'answer'"
+      - agent: sdr_coordinator_agent
+        condition: "calling_agent_response.from_agent == 'sdr_coordinator_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: outreach_writer_agent
+        condition: "calling_agent_response.from_agent == 'outreach_writer_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: campaign_launcher_agent
+        condition: "calling_agent_response.from_agent == 'campaign_launcher_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: gtm_strategist_agent
+        condition: "calling_agent_response.from_agent == 'gtm_strategist_agent' and calling_agent_response.verdict == 'answer'"
 
   sales_lead_human:
     name: sales_lead_human
     agent_type: "human"
-    human_interface: "webhook"
-    communication_type: "dual"
-    human_timeout_seconds: 86400
-    description: "Sales Lead — approves a campaign before it sends (spend + brand gate)."
+    human_interface: "default"   # the Inbox (no vault connection needed)
+    communication_type: "chain"
+    reply_reader:                 # reads what the person meant (2.4.528); routes read `verdict`
+      model: gpt-4o-mini
+      prompt: "Read which one the person chose: answer, approve, hold. 'answer' means they answered the agent's question rather than deciding. Words like 'ok', 'go ahead' or 'looks good' agree with what the agent proposed. 'hold' means anything else: no, not now, wait, or a refusal."
+    human_timeout_seconds: 86400        # 24 h
+    description: "Sales Lead — approves a campaign before any lead is sourced or any email sent (spend + brand gate)."
     fallback_on_timeout: true
     fallback_response:
       human_decision: held
       human_message: held_for_review
-    webhook_config:
-      outbound_url: "${HITL_OUTBOUND_URL:http://127.0.0.1:9999/human-notify}"
-      outbound_headers: {Content-Type: "application/json"}
-      outbound_timeout: 30
+      verdict: hold
     yields:
-      human_message: "string"           # approve | held_for_review
-    inputs:
-      campaign_id: "string"
-      target_size: "number"
-      sequence_shape: "string"
+      verdict: "string"           # answer | approve | hold
+      human_message: "string"           # approve | reject | held_for_review
+    human_prompt_template: |
+      A campaign plan is waiting for your approval (target size, sequence and
+      offering above). Reply with exactly one word:
+        approve  — leads are sourced and sequences written; the launcher
+                   re-checks your approval before anything is sent
+        reject   — nothing is sourced or sent; the decision is recorded
     can_call:
-      # Approved → source the leads.
+      # Approved → source the leads. The prospector writes this approval onto
+      # the campaign record; the launcher re-reads it before any send.
       - agent: "prospector_agent"
-        condition: "calling_agent_response.human_message == 'approve'"
-      # Held/unanswered (default-deny on send) → record; nothing sends.
+        condition: "calling_agent_response.verdict == 'approve'"
+      # Anything else (reject, held) → record; nothing is sourced or sent.
       - agent: "audit_logger_agent"
-        condition: "calling_agent_response.human_message == 'held_for_review'"
+        condition: "calling_agent_response.verdict != 'approve' and calling_agent_response.verdict != 'answer'"
+      - agent: campaign_strategist_agent
+        condition: "calling_agent_response.from_agent == 'campaign_strategist_agent' and calling_agent_response.verdict == 'answer'"
 
   sdr_human:
     name: sdr_human
     agent_type: "human"
-    human_interface: "webhook"
-    communication_type: "dual"
+    human_interface: "default"   # the Inbox (no vault connection needed)
+    communication_type: "chain"
+    reply_reader:                 # reads what the person meant (2.4.528); routes read `verdict`
+      model: gpt-4o-mini
+      prompt: "Read which one the person chose: answer, book, hold, send_reply. 'answer' means they answered the agent's question rather than deciding. Words like 'ok', 'go ahead' or 'looks good' agree with what the agent proposed. 'hold' means anything else: no, not now, wait, or a refusal."
     human_timeout_seconds: 14400        # 4h
-    description: "SDR — works a flagged reply: book a meeting, send a reply, or hold."
+    description: "SDR — works a flagged reply: book a meeting, log a reply sent from their mailbox, or hold."
     fallback_on_timeout: true
     fallback_response:
       human_decision: held
       human_message: held_for_review
-    webhook_config:
-      outbound_url: "${HITL_OUTBOUND_URL:http://127.0.0.1:9999/human-notify}"
-      outbound_headers: {Content-Type: "application/json"}
-      outbound_timeout: 30
+      verdict: hold
     yields:
-      human_message: "string"           # book | send_reply | held_for_review
-    inputs:
-      reply_id: "string"
-      lead_id: "string"
-      draft_response: "string"
-      classified_as: "string"
+      verdict: "string"           # answer | book | hold | send_reply
+      human_message: "string"           # book | send_reply | hold | held_for_review
+    human_prompt_template: |
+      A prospect replied and it needs you (the reply, its classification and
+      a suggested response are above). Reply with exactly one word:
+        book        — book the meeting on the calendar
+        send_reply  — you sent the reply from your mailbox; log it to the CRM
+        hold        — do nothing now; the decision is recorded
     can_call:
       - agent: "meeting_scheduler_agent"
-        condition: "calling_agent_response.human_message == 'book'"
+        condition: "calling_agent_response.verdict == 'book'"
+      # This pod sends nothing on this branch: the SDR replies from their own
+      # mailbox / sequencer and the outcome is written to the CRM.
       - agent: "records_keeper_agent"
-        condition: "calling_agent_response.human_message == 'send_reply'"
+        condition: "calling_agent_response.verdict == 'send_reply'"
       - agent: "audit_logger_agent"
-        condition: "calling_agent_response.human_message == 'held_for_review'"
+        condition: "calling_agent_response.verdict != 'book' and calling_agent_response.verdict != 'send_reply' and calling_agent_response.verdict != 'answer'"
+      - agent: reply_triager_agent
+        condition: "calling_agent_response.from_agent == 'reply_triager_agent' and calling_agent_response.verdict == 'answer'"
 
   # ─────────────────────────────────────────────────────────────────────
   # WORM audit sink — hash-chained, append-only, the terminus of every path.
@@ -840,7 +836,7 @@ agents:
     name: audit_logger_agent
     agent_type: "external"
     framework: "custom"
-    communication_type: "execute"
+    communication_type: "chain"
     description: "WORM audit — hash-chains every GTM/offering/campaign/launch/reply/booking decision, AND every held gate. Terminus."
     connector_config:
       sink_type: "local_file"
@@ -850,7 +846,4 @@ agents:
       written_at_utc: "string"
       hash_chain_prev: "string"
       hash_chain_current: "string"
-    inputs:
-      session_id: "string"
-      payload: "object"
     can_call: []
